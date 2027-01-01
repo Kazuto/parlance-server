@@ -89,6 +89,14 @@ func recordLocalizationHistory(tx *gorm.DB, l *Localization, action string) erro
 		return nil
 	}
 
+	history := NewLocalizationHistory(l, action)
+
+	return tx.Create(&history).Error
+}
+
+// NewLocalizationHistory returns the history row of an action on l, as the hooks write
+// it. Code saving many rows without hooks writes these itself, several a statement.
+func NewLocalizationHistory(l *Localization, action string) LocalizationHistory {
 	userID := l.UpdatedBy
 
 	switch action {
@@ -103,7 +111,7 @@ func recordLocalizationHistory(tx *gorm.DB, l *Localization, action string) erro
 		comment = l.ReviewComment
 	}
 
-	history := LocalizationHistory{
+	return LocalizationHistory{
 		LocalizationID: l.ID,
 		LocaleID:       l.LocaleID,
 		EntryID:        l.EntryID,
@@ -114,8 +122,6 @@ func recordLocalizationHistory(tx *gorm.DB, l *Localization, action string) erro
 		Comment:        comment,
 		ChangedAt:      time.Now(),
 	}
-
-	return tx.Create(&history).Error
 }
 
 // RecordReview writes the history of a review, which the review saves without hooks

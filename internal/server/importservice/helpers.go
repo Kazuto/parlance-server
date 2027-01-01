@@ -19,6 +19,7 @@ import (
 	"github.com/kazuto/parlance-server/internal/taskqueue"
 	"github.com/kazuto/parlance-server/internal/webhook"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // importPlan lists the writes an import makes, computed from the existing rows.
@@ -57,7 +58,7 @@ type importTarget struct {
 // maxImportChanges is how many changes a dry run lists
 const maxImportChanges = 500
 
-// importBatchSize is how many rows one insert writes. Postgres takes at most 65,535
+// importBatchSize is how many rows one statement writes. Postgres takes at most 65,535
 // parameters a statement, and a translation has 16, so a large file needs several.
 const importBatchSize = 500
 
@@ -206,9 +207,9 @@ func importTranslations(
 	return result, nil
 }
 
-// deleteScopeLocalizations removes the locale's translations of all entries in the scopes,
-// one row at a time so each deletion is recorded in the history with its author. Returns
-// the deleted translations by entry id.
+// deleteScopeLocalizations removes the locale's translations of all entries in the scopes
+// and records each deletion in the history with its author. Returns the deleted
+// translations by entry id.
 func deleteScopeLocalizations(tx *gorm.DB, userID, localeID string, scopeIDs []string) (map[string]models.Localization, error) {
 	var localizations []models.Localization
 	if err := tx.
@@ -219,17 +220,33 @@ func deleteScopeLocalizations(tx *gorm.DB, userID, localeID string, scopeIDs []s
 	}
 
 	replaced := make(map[string]models.Localization, len(localizations))
+	ids := make([]string, len(localizations))
+	history := make([]models.LocalizationHistory, len(localizations))
 
 	for i := range localizations {
 		localizations[i].UpdatedBy = &userID // credited in the deletion's history row
-		if err := tx.Delete(&localizations[i]).Error; err != nil {
-			return nil, err
-		}
-
+		ids[i] = localizations[i].ID
+		history[i] = models.NewLocalizationHistory(&localizations[i], "deleted")
 		replaced[localizations[i].EntryID] = localizations[i]
 	}
 
-	return replaced, nil
+	// Deleted by their ids, which leaves the hooks no row to write the history of
+	for chunk := range slices.Chunk(ids, importBatchSize) {
+		if err := tx.Where("id IN ?", chunk).Delete(&models.Localization{}).Error; err != nil {
+			return nil, err
+		}
+	}
+
+	return replaced, createHistory(tx, history)
+}
+
+// createHistory writes the history rows of translations saved without hooks
+func createHistory(tx *gorm.DB, history []models.LocalizationHistory) error {
+	if len(history) == 0 {
+		return nil
+	}
+
+	return tx.CreateInBatches(&history, importBatchSize).Error
 }
 
 // planImport sorts the translations into creates, updates and skips according to the mode
@@ -337,9 +354,10 @@ func planImport(
 		}
 
 		if localization, ok := localizationMap[entry.ID]; ok {
-			// Unchanged text keeps its review state, unless the import approves it. Changed
-			// or approved text is written for the default text as it is now.
-			if localization.Translation != value {
+			// Unchanged text stays as it is, unless the import approves it. Changed or
+			// approved text is written for the default text as it is now.
+			changed := localization.Translation != value
+			if changed {
 				add(entry.ID, &pb.ImportChange{
 					Key: key, Action: pb.ImportChangeAction_IMPORT_CHANGE_ACTION_CHANGE,
 					OldTranslation: localization.Translation, NewTranslation: value,
@@ -361,8 +379,11 @@ func planImport(
 				localization.ClearOutdated()
 			}
 
-			localization.UpdatedBy = &userID
-			plan.localizationsToUpdate = append(plan.localizationsToUpdate, *localization)
+			if changed || options.approve {
+				localization.UpdatedBy = &userID
+				plan.localizationsToUpdate = append(plan.localizationsToUpdate, *localization)
+			}
+
 			result.EntriesUpdated++
 		} else {
 			localization := models.Localization{
@@ -508,7 +529,8 @@ func summarizeChanges(tx *gorm.DB, result *pb.ImportResult, plan *importPlan, ta
 	return nil
 }
 
-// applyImport writes the planned changes
+// applyImport writes the planned changes, many rows a statement. The translations are
+// saved without hooks, so it writes their history itself.
 func applyImport(
 	tx *gorm.DB,
 	result *pb.ImportResult,
@@ -518,6 +540,9 @@ func applyImport(
 	translations map[string]string,
 	options importOptions,
 ) error {
+	// The entries to add to the scopes, by id
+	var scoped []string
+
 	if len(plan.entriesToCreate) > 0 {
 		if err := tx.CreateInBatches(&plan.entriesToCreate, importBatchSize).Error; err != nil {
 			return err
@@ -525,11 +550,7 @@ func applyImport(
 
 		for i := range plan.entriesToCreate {
 			entry := &plan.entriesToCreate[i]
-			if len(scopes) > 0 {
-				if err := tx.Model(entry).Association("Scopes").Append(&scopes); err != nil {
-					return err
-				}
-			}
+			scoped = append(scoped, entry.ID)
 
 			plan.localizationsToCreate = append(plan.localizationsToCreate, models.Localization{
 				EntryID:     entry.ID,
@@ -543,30 +564,81 @@ func applyImport(
 	}
 
 	for _, entry := range plan.entriesToAddScopes {
-		if err := tx.Model(entry).Association("Scopes").Append(&scopes); err != nil {
-			return err
-		}
+		scoped = append(scoped, entry.ID)
 	}
 
-	for _, entry := range plan.entriesToDescribe {
-		if err := tx.Model(entry).Updates(map[string]any{"description": entry.Description, "updated_by": userID}).Error; err != nil {
-			return err
-		}
+	if err := addToScopes(tx, scoped, scopes, userID); err != nil {
+		return err
 	}
+
+	if err := describeEntries(tx, plan.entriesToDescribe, userID); err != nil {
+		return err
+	}
+
+	withoutHooks := tx.Session(&gorm.Session{SkipHooks: true})
 
 	if len(plan.localizationsToCreate) > 0 {
-		if err := tx.CreateInBatches(&plan.localizationsToCreate, importBatchSize).Error; err != nil {
+		if err := withoutHooks.CreateInBatches(&plan.localizationsToCreate, importBatchSize).Error; err != nil {
 			return err
 		}
+	}
+
+	// Writes every column of the rows, as Save would
+	if len(plan.localizationsToUpdate) > 0 {
+		if err := withoutHooks.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "id"}}, UpdateAll: true}).
+			CreateInBatches(&plan.localizationsToUpdate, importBatchSize).Error; err != nil {
+			return err
+		}
+	}
+
+	history := make([]models.LocalizationHistory, 0, len(plan.localizationsToCreate)+len(plan.localizationsToUpdate))
+	for i := range plan.localizationsToCreate {
+		history = append(history, models.NewLocalizationHistory(&plan.localizationsToCreate[i], "created"))
 	}
 
 	for i := range plan.localizationsToUpdate {
-		if err := tx.Save(&plan.localizationsToUpdate[i]).Error; err != nil {
-			return err
+		history = append(history, models.NewLocalizationHistory(&plan.localizationsToUpdate[i], "updated"))
+	}
+
+	return createHistory(tx, history)
+}
+
+// addToScopes adds the entries to the scopes, skipping the links they already have
+func addToScopes(tx *gorm.DB, entryIDs []string, scopes []models.Scope, userID string) error {
+	links := make([]models.EntryScope, 0, len(entryIDs)*len(scopes))
+
+	for _, entryID := range entryIDs {
+		for _, scope := range scopes {
+			links = append(links, models.EntryScope{EntryID: entryID, ScopeID: scope.ID, CreatedBy: &userID})
 		}
 	}
 
-	return nil
+	if len(links) == 0 {
+		return nil
+	}
+
+	return tx.Clauses(clause.OnConflict{DoNothing: true}).
+		Omit("Entry", "Scope").
+		CreateInBatches(&links, importBatchSize).Error
+}
+
+// describeEntries saves the entries' new descriptions
+func describeEntries(tx *gorm.DB, entries []*models.Entry, userID string) error {
+	if len(entries) == 0 {
+		return nil
+	}
+
+	now := time.Now()
+
+	for _, entry := range entries {
+		entry.UpdatedBy = &userID
+		entry.UpdatedAt = now
+	}
+
+	return tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"description", "updated_by", "updated_at"}),
+	}).Omit(clause.Associations).CreateInBatches(&entries, importBatchSize).Error
 }
 
 // emitImported sends the import's new entries to webhooks, and its translations: as
