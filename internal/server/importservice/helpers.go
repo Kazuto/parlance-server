@@ -57,6 +57,10 @@ type importTarget struct {
 // maxImportChanges is how many changes a dry run lists
 const maxImportChanges = 500
 
+// importBatchSize is how many rows one insert writes. Postgres takes at most 65,535
+// parameters a statement, and a translation has 16, so a large file needs several.
+const importBatchSize = 500
+
 // errDryRun rolls back the transaction of a dry run
 var errDryRun = stderrors.New("dry run")
 
@@ -515,7 +519,7 @@ func applyImport(
 	options importOptions,
 ) error {
 	if len(plan.entriesToCreate) > 0 {
-		if err := tx.Create(&plan.entriesToCreate).Error; err != nil {
+		if err := tx.CreateInBatches(&plan.entriesToCreate, importBatchSize).Error; err != nil {
 			return err
 		}
 
@@ -551,7 +555,7 @@ func applyImport(
 	}
 
 	if len(plan.localizationsToCreate) > 0 {
-		if err := tx.Create(&plan.localizationsToCreate).Error; err != nil {
+		if err := tx.CreateInBatches(&plan.localizationsToCreate, importBatchSize).Error; err != nil {
 			return err
 		}
 	}
